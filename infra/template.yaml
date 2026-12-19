@@ -1,0 +1,595 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  EcoTrack - Smart City Environment Monitoring System (AWS Winter League 2026).
+  Production serverless stack: S3 (private) + CloudFront (OAC) + API Gateway (REST) +
+  Lambda (Node.js 20 TypeScript) + DynamoDB (Single-Table) + SNS + Cognito + SSM.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - prod
+    Description: Deployment environment name
+
+  AlertNotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address to receive SNS environmental alert notifications
+
+  AdditionalAllowedOrigin:
+    Type: String
+    Default: ''
+    Description: Optional extra CORS origin (e.g. http://localhost:5173 for local testing against AWS)
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertNotificationEmail, '']]
+  HasAdditionalOrigin: !Not [!Equals [!Ref AdditionalAllowedOrigin, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Timeout: 15
+    Tracing: Active
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        TABLE_NAME: !Ref EcoTrackTable
+        COGNITO_USER_POOL_ID: !Ref EcoTrackUserPool
+        COGNITO_CLIENT_ID: !Ref EcoTrackUserPoolClient
+        THRESHOLDS_PARAM_NAME: !Ref DefaultThresholdsParameter
+        ALLOWED_ORIGIN: !Sub 'https://${CloudFrontDistribution.DomainName}'
+        ADDITIONAL_ALLOWED_ORIGIN: !If [HasAdditionalOrigin, !Ref AdditionalAllowedOrigin, '']
+        IS_LOCAL_DEV: 'false'
+
+Resources:
+  # ============================================================================
+  # 1. Amazon DynamoDB (Single-Table Design with GSI1, PITR, Encryption)
+  # ============================================================================
+  EcoTrackTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'EcoTrack-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  # ============================================================================
+  # 2. SSM Parameter Store (Default Thresholds Configuration)
+  # ============================================================================
+  DefaultThresholdsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/ecotrack/${Environment}/default-thresholds'
+      Type: String
+      Description: Default environmental alert thresholds for EcoTrack
+      Value: '{"aqiWarning":100,"aqiCritical":150,"tempMax":38,"tempMin":10,"humidityMax":85,"humidityMin":20,"noiseMax":75}'
+
+  # ============================================================================
+  # 3. Amazon SNS (Environmental Alerts Topic + Optional Email Subscription)
+  # ============================================================================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'ecotrack-alerts-${Environment}'
+      DisplayName: EcoTrack Smart City Alerts
+      KmsMasterKeyId: alias/aws/sns
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertNotificationEmail
+
+  # ============================================================================
+  # 4. Amazon Cognito (Admin Authentication)
+  # ============================================================================
+  EcoTrackUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub 'ecotrack-admins-${Environment}'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+
+  EcoTrackUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub 'ecotrack-web-client-${Environment}'
+      UserPoolId: !Ref EcoTrackUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ============================================================================
+  # 5. Amazon API Gateway (REST API)
+  # ============================================================================
+  EcoTrackApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub 'ecotrack-rest-api-${Environment}'
+      StageName: !Ref Environment
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 50
+          ThrottlingRateLimit: 25
+      Cors:
+        AllowMethods: "'GET,POST,PUT,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,X-Amz-Date,X-Api-Key'"
+        AllowOrigin: !If
+          - HasAdditionalOrigin
+          - "'*'"
+          - !Sub "'https://${CloudFrontDistribution.DomainName}'"
+        MaxAge: "'600'"
+
+  # ============================================================================
+  # 6. AWS Lambda Functions (TypeScript compiled via esbuild, Least Privilege)
+  # ============================================================================
+  DashboardFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'ecotrack-dashboard-${Environment}'
+      CodeUri: ../backend
+      Handler: src/handlers/dashboard.handler
+      Description: Aggregates dashboard KPIs, latest readings, and recent alert summaries
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EcoTrackTable.Arn
+                - !Sub '${EcoTrackTable.Arn}/index/GSI1'
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ecotrack/${Environment}/*'
+      Events:
+        GetDashboard:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /dashboard
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: node20
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/dashboard.ts
+
+  DashboardLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DashboardFunction}'
+      RetentionInDays: 14
+
+  GetReadingsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'ecotrack-get-readings-${Environment}'
+      CodeUri: ../backend
+      Handler: src/handlers/readings.getReadingsHandler
+      Description: Fetches latest environmental readings and historical time-series data
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EcoTrackTable.Arn
+                - !Sub '${EcoTrackTable.Arn}/index/GSI1'
+      Events:
+        GetReadings:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /readings
+            Method: GET
+        GetReadingsHistory:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /readings/history
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: node20
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/readings.ts
+
+  GetReadingsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${GetReadingsFunction}'
+      RetentionInDays: 14
+
+  PostReadingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'ecotrack-post-reading-${Environment}'
+      CodeUri: ../backend
+      Handler: src/handlers/readings.postReadingHandler
+      Description: Validates and stores environmental readings, evaluates thresholds, and publishes SNS alerts
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref AlertsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EcoTrackTable.Arn
+                - !Sub '${EcoTrackTable.Arn}/index/GSI1'
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ecotrack/${Environment}/*'
+      Events:
+        PostReadings:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /readings
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: node20
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/readings.ts
+
+  PostReadingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${PostReadingFunction}'
+      RetentionInDays: 14
+
+  AlertsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'ecotrack-alerts-${Environment}'
+      CodeUri: ../backend
+      Handler: src/handlers/alerts.handler
+      Description: Retrieves alert history and dispatches test SNS notifications
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref AlertsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EcoTrackTable.Arn
+                - !Sub '${EcoTrackTable.Arn}/index/GSI1'
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+      Events:
+        GetAlerts:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /alerts
+            Method: GET
+        TestAlert:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /alerts/test
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: node20
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/alerts.ts
+
+  AlertsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AlertsFunction}'
+      RetentionInDays: 14
+
+  LocationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'ecotrack-locations-${Environment}'
+      CodeUri: ../backend
+      Handler: src/handlers/locations.handler
+      Description: Lists, creates, and updates smart city monitoring locations
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EcoTrackTable.Arn
+                - !Sub '${EcoTrackTable.Arn}/index/GSI1'
+      Events:
+        GetLocations:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /locations
+            Method: GET
+        CreateLocation:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /locations
+            Method: POST
+        UpdateLocation:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /locations/{id}
+            Method: PUT
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: node20
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/locations.ts
+
+  LocationsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${LocationsFunction}'
+      RetentionInDays: 14
+
+  ThresholdsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'ecotrack-thresholds-${Environment}'
+      CodeUri: ../backend
+      Handler: src/handlers/thresholds.handler
+      Description: Reads and updates configurable environmental alert thresholds
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt EcoTrackTable.Arn
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ecotrack/${Environment}/*'
+      Events:
+        GetThresholds:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /thresholds
+            Method: GET
+        UpdateThresholds:
+          Type: Api
+          Properties:
+            RestApiId: !Ref EcoTrackApi
+            Path: /thresholds
+            Method: PUT
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: node20
+        Sourcemap: true
+        EntryPoints:
+          - src/handlers/thresholds.ts
+
+  ThresholdsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ThresholdsFunction}'
+      RetentionInDays: 14
+
+  # ============================================================================
+  # 7. Private Amazon S3 + Amazon CloudFront with Origin Access Control (OAC)
+  # ============================================================================
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'ecotrack-frontend-${Environment}-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'ecotrack-oac-${Environment}'
+        Description: Origin Access Control for private EcoTrack S3 bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub 'ecotrack-security-headers-${Environment}'
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: EcoTrack Smart City Dashboard CDN
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: S3PrivateOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3PrivateOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway REST API base URL
+    Value: !Sub 'https://${EcoTrackApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+  CloudFrontUrl:
+    Description: Public HTTPS URL for EcoTrack Dashboard (CloudFront)
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+  FrontendBucketName:
+    Description: Private S3 bucket name for uploading frontend dist/
+    Value: !Ref FrontendBucket
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID for cache invalidations
+    Value: !Ref CloudFrontDistribution
+  DynamoDBTableName:
+    Description: Single-table DynamoDB table name
+    Value: !Ref EcoTrackTable
+  SNSTopicArn:
+    Description: SNS topic ARN for environmental alerts
+    Value: !Ref AlertsTopic
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID for admin authentication
+    Value: !Ref EcoTrackUserPool
+  CognitoUserPoolClientId:
+    Description: Cognito User Pool Client ID for frontend auth
+    Value: !Ref EcoTrackUserPoolClient

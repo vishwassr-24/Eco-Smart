@@ -1,0 +1,19 @@
+{
+  "name": "ecotrack-smart-city",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EcoTrack - Smart City Environment Monitoring System (AWS Winter League 2026)",
+  "scripts": {
+    "install:all": "npm install --prefix backend && npm install --prefix frontend",
+    "dev:backend": "npm run dev --prefix backend",
+    "dev:frontend": "npm run dev --prefix frontend",
+    "build:backend": "npm run build --prefix backend",
+    "build:frontend": "npm run build --prefix frontend",
+    "build": "npm run build:backend && npm run build:frontend",
+    "test:backend": "npm run test --prefix backend",
+    "test:frontend": "npm run test --prefix frontend",
+    "test": "npm run test:backend && npm run test:frontend",
+    "seed:local": "npm run seed:local --prefix backend",
+    "seed:aws": "npm run seed:aws --prefix backend"
+  }
+}

@@ -1,0 +1,10 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "ecotrack-prod"
+resolve_s3 = true
+s3_prefix = "ecotrack-prod"
+region = "ap-south-1"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "Environment=prod AlertNotificationEmail=your-email@example.com"
+confirm_changeset = true
